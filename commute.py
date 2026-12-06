@@ -74,7 +74,7 @@ def hapi(ep, **p):
     q = f"/{ep}?" + urlencode({"accessId": E("RMV_KEY"), "format": "json", **p})
     if E("RMV_RELAY"):  # RMV blocks GitHub's runners for hours at a time; the Cloudflare relay (relay/worker.js) asks from elsewhere
         try:
-            return json.loads(get(E("RMV_RELAY").rstrip("/") + "/hapi" + q, headers={"x-relay-key": E("RMV_RELAY_KEY", "")}))
+            return json.loads(get(E("RMV_RELAY").rstrip("/") + "/hapi" + q, headers={"x-relay-key": E("RMV_RELAY_KEY", ""), "User-Agent": "commute-bot"}))
         except Exception as e:
             print("RMV relay failed, trying RMV directly:", type(e).__name__, e)
     return json.loads(get(API + q))

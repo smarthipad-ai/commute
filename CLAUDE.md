@@ -90,7 +90,7 @@ The user keeps reminders in a git-ignored local `reminders.txt` and uploads it w
   tried, while Open-Meteo/DWD answer and RMV works from a home connection. A fresh runner doesn't help. v6.db.transport.rest also timed out
   and bahn.de's API returns 403, so neither is a fallback. The code degrades (`get()` skips a dead host for 10 min, weather falls back
   to central Frankfurt, one "RMV is down" ping). The fix is the Cloudflare relay: `relay/worker.js`, deployed in the user's free
-  Cloudflare account with a `RELAY_KEY` secret matching the repo's `RMV_RELAY_KEY`. `hapi()` uses it when `RMV_RELAY` is set.
+  Cloudflare account with a `RELAY_KEY` secret matching the repo's `RMV_RELAY_KEY`. `hapi()` uses it when `RMV_RELAY` is set. Cloudflare rejects Python's default `Python-urllib` user agent (403, error code 1010), so relay calls send `User-Agent: commute-bot`.
 - **GitHub runner** is pinned to `ubuntu-24.04`; actions are `checkout@v5`, `setup-python@v6` (Node 24).
 
 - **Live alerts:** `sig()` emits one item per delay step reached, and `watch()` keeps every item told, so a delay wobbling around a step can't
