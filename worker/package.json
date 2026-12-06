@@ -1,1 +1,2 @@
-{"name":"commute-worker","private":true,"type":"module","scripts":{"dev":"wrangler dev --test-scheduled","deploy":"wrangler deploy"},"devDependencies":{"wrangler":"^4.171.0"}}
+{ "name": "commute-worker", "private": true, "type": "module",
+  "scripts": { "dev": "wrangler dev --test-scheduled", "deploy": "wrangler deploy", "logs": "wrangler tail --format pretty" } }

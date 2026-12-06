@@ -15,7 +15,7 @@ They live only in repo secrets.
 | 06:45 Mon–Fri | Morning brief ping + `/brief/` page; then watches the 07:30 trips until 07:00 | `brief.py` (morning) |
 | 07:00–09:00 Mon–Fri | Live session home → work: check every 5 min, hourly status ping, instant ping on a new cancellation or each delay step (+5, 10, 20, 30), quiet "back to normal" ping, one "RMV is down" / "RMV is back" pair, "time to go" ping ~10 min before the first clean trip from 07:30 | Worker `tick()` |
 | 15:00–17:30 Mon–Fri | Live session work → home (time-to-go only if `WORK_LEAVE` is set) | Worker `tick()` |
-| 20:00 daily | Evening heads-up for tomorrow, sent only when something needs doing. Before a workday it's the full preview (Sunday always sends). Before a weekend/holiday it only checks bins, reminders and DWD warnings | `brief.py` (evening) |
+| 20:00 daily | Evening heads-up for tomorrow, sent only when something needs doing. Its page also carries news since the morning (page only, never the ping, and not written to `news.json`). Before a workday it's the full preview (Sunday always sends). Before a weekend/holiday it only checks bins, reminders and DWD warnings | `brief.py` (evening) |
 
 No brief and no live sessions on Hesse public holidays (`commute.holiday()`).
 
@@ -97,9 +97,13 @@ The user keeps reminders in a git-ignored local `reminders.txt` and uploads it w
   and bahn.de's API returns 403, so neither is a fallback. The code degrades (`get()` skips a dead host for 10 min, weather falls back
   to central Frankfurt, one "RMV is down" ping). The fix is the Cloudflare relay: `/hapi/` on the Worker in `worker/`, in the user's free
   Cloudflare account, with a `RELAY_KEY` secret matching the repo's `RMV_RELAY_KEY`. The live commute avoids the problem by running there. `hapi()` uses it when `RMV_RELAY` is set. Cloudflare rejects Python's default `Python-urllib` user agent (403, error code 1010), so relay calls send `User-Agent: commute-bot`.
-- **Workers free plan:** 10 ms CPU per invocation (fetch waits don't count); runs measure 13–23 ms and have been allowed so far. If they
-  start failing with `exceededCpu` (`npx wrangler tail`), the $5 Workers plan fixes it. 50 outside calls per invocation, 1000 KV writes/day.
-  The Cache API is a no-op on workers.dev, so the page reuses its last render in memory for 60 s.
+- **Workers free plan: 10 ms CPU per invocation** (fetch waits don't count). Parsing RMV's ~90 KB trip pages is what costs, so `trips()`
+  sends each page through the `SELF` service binding to `/_trip` (`chunk()`, `PER` pages per call), which fetches, parses and returns only
+  the modelled trips. Measured: `/_trip` 1–6 ms, main run 2–7 ms. Also: no `Intl`/`toLocale*` with a time zone (tens of ms on a fresh isolate;
+  `now()` applies EU summer time by hand), trip requests turn off tariff/poly/passlist/freq data, and address lookups are cached in KV
+  (`place:HOME_ADDR`, refreshed when the secret changes). Check with `npx wrangler tail --format json` (`cpuTime`). 50 outside calls and
+  1000 KV writes a day. The Cache API is a no-op on workers.dev, so the page reuses its last render in memory for 60 s (`?fresh=1` skips it;
+  the page's Refresh button uses that).
 - **GitHub runner** is pinned to `ubuntu-24.04`; actions are `checkout@v5`, `setup-python@v6` (Node 24).
 
 - **Live alerts:** `sig()` emits one item per delay step reached, and `watch()` keeps every item told, so a delay wobbling around a step can't
@@ -113,7 +117,7 @@ The user keeps reminders in a git-ignored local `reminders.txt` and uploads it w
 Worker (Node is in `~/.local/opt/node`): `cd worker && npx wrangler dev --test-scheduled`, then open `/` or
 `curl "localhost:8787/__scheduled?cron=*/5+5-16+*+*+MON-FRI"` (needs a git-ignored `.dev.vars` with the secrets). Or import `src/index.js`
 in Node with `fetch`, `Date.now` and a Map-backed `KV` faked, and call `scheduled()` for each 5-min slot.
-Deploy: `npx wrangler deploy`; logs and CPU time: `npx wrangler tail --format json`; secrets: `npx wrangler secret put NAME`.
+In `worker/`: `npm run deploy`, `npm run logs` (live log with CPU time per call), `npx wrangler secret put NAME`.
 
 There are no unit test files; test by running pieces locally with real or faked inputs:
 

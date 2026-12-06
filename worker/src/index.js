@@ -1,15 +1,15 @@
-const API = "https://www.rmv.de/hapi", LATE = 5, AHEAD = 60, MIN = 60000, DAY = 86400000;
-const STEPS = [LATE, 10, 20, 30], CLEAR = 2, OUTAGE = 2;
+const API = "https://www.rmv.de/hapi", LATE = 5, AHEAD = 60, MIN = 60000, HOUR = 3600000, DAY = 86400000;
+const STEPS = [LATE, 10, 20, 30], CLEAR = 2, OUTAGE = 2, PER = 1;  // RMV pages per sub-call; ~3 ms CPU each
 const DEF = { AM_FROM: "07:00", AM_TO: "09:00", PM_FROM: "15:00", PM_TO: "17:30", BRIEF_LEAVE: "07:30" };
 let env = {};
 const E = k => env[k] || DEF[k];
 
-const berlin = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
-  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-// all times are Berlin wall-clock ms stored as if UTC, matching RMV's local date/time strings
+// all times are Berlin wall-clock ms stored as if UTC, matching RMV's local date/time strings.
+// EU summer time by hand: Intl with a time zone costs tens of ms of CPU on a fresh isolate (free plan allows 10)
+const lastSun = (y, m) => { const d = new Date(Date.UTC(y, m + 1, 0)); return d.getTime() - d.getUTCDay() * DAY; };
 const now = (at = Date.now()) => {
-  const p = Object.fromEntries(berlin.formatToParts(at).map(x => [x.type, +x.value]));
-  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  const y = new Date(at).getUTCFullYear(), dst = at >= lastSun(y, 2) + HOUR && at < lastSun(y, 9) + HOUR;
+  return at + (dst ? 2 : 1) * HOUR;
 };
 const iso = t => new Date(t).toISOString();
 const T = t => iso(t).slice(11, 16), ymd = t => iso(t).slice(0, 10);
@@ -48,13 +48,17 @@ async function get(url, tries = 3, init = {}) {
 const hapi = async (ep, p) => (await get(`${API}/${ep}?` + new URLSearchParams({ accessId: env.RMV_KEY, format: "json", ...p }))).json();
 
 const places = {};
-async function place(v) {
+async function place(k) {
+  const v = env[k];
   if (places[v]) return places[v];
   const m = v.match(/^\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*$/);
   if (m) return places[v] = { CoordLat: (+m[1]).toFixed(6), CoordLong: (+m[2]).toFixed(6) };
+  const c = await env.KV.get("place:" + k, "json");
+  if (c?.v === v) return places[v] = c.p;
   const x = (await hapi("location.name", { input: v, type: "ALL", maxNo: 1 })).stopLocationOrCoordLocation?.[0];
   const p = x?.StopLocation || x?.CoordLocation;
   if (!p) throw new Error("RMV found no location for an address");
+  await env.KV.put("place:" + k, JSON.stringify({ v, p: { Id: p.id } }), { expirationTtl: 30 * 86400 });
   return places[v] = { Id: p.id };
 }
 
@@ -106,21 +110,42 @@ function model(t) {
   return { legs, rides, leave, arr, issues, demand: rides.some(r => r.demand) };
 }
 
-async function trips(o, d, lf, lt) {
-  const q = lf - 20 * MIN, p = { date: ymd(q), time: T(q), numF: 6, tariff: 0 };
+async function chunk(q) {
+  const [a, b] = +q.back ? ["WORK_ADDR", "HOME_ADDR"] : ["HOME_ADDR", "WORK_ADDR"], lt = +q.lt;
+  const [o, d] = await Promise.all([place(a), place(b)]);
+  const t = +q.lf - 20 * MIN, p = { date: ymd(t), time: T(t), numF: 6, tariff: 0, poly: 0, passlist: 0, withFreq: 0, trainComposition: 0 };
   for (const [k, v] of Object.entries(o)) p["origin" + k] = v;
   for (const [k, v] of Object.entries(d)) p["dest" + k] = v;
+  const ms = [];
+  let ctx = q.ctx || null;
+  for (let i = 0; i < +q.n; i++) {
+    const r = await hapi("trip", ctx ? { ...p, context: ctx } : p), got = (r.Trip || []).map(model).filter(Boolean);
+    ms.push(...got);
+    ctx = r.scrF;
+    if (!got.length || !ctx || Math.max(...got.map(m => m.leave)) > lt) return { ms, ctx: "" };
+  }
+  return { ms, ctx };
+}
+
+// RMV pages are fetched and parsed PER at a time in separate invocations through the SELF binding:
+// parsing ~90 KB per page is what pushed single runs past the free plan's 10 ms CPU
+async function getChunk(q) {
+  if (!env.SELF) return chunk(q);
+  const r = await env.SELF.fetch("https://self/_trip?" + new URLSearchParams(q), { headers: { "x-relay-key": env.RELAY_KEY } });
+  if (!r.ok) throw new Error(`trip page: ${await r.text()}`);
+  return r.json();
+}
+
+async function trips(back, lf, lt) {
   const out = [], seen = new Set();
-  let ctx = null;
-  for (let i = 0; i < 5; i++) {
-    const r = await hapi("trip", ctx ? { ...p, context: ctx } : p);
-    const ms = (r.Trip || []).map(model).filter(Boolean);
-    for (const m of ms) {
+  let ctx = "";
+  for (let left = 5; left > 0; left -= PER) {
+    const r = await getChunk({ back: +back, lf, lt, ctx, n: Math.min(PER, left) });
+    for (const m of r.ms) {
       const key = [m.leave, m.arr, ...m.rides.map(x => x.name)].join("|");
       if (!seen.has(key) && lf <= m.leave && m.leave <= lt) { seen.add(key); out.push(m); }
     }
-    ctx = r.scrF;
-    if (!ms.length || !ctx || Math.max(...ms.map(m => m.leave)) > lt) break;
+    if (!(ctx = r.ctx)) break;
   }
   const n = now();
   for (const m of out) Object.assign(m, { gone: m.leave < n, ok: !m.issues.length });
@@ -133,9 +158,7 @@ async function trips(o, d, lf, lt) {
 }
 
 async function snapshot(back) {
-  const [a, b] = back ? ["WORK_ADDR", "HOME_ADDR"] : ["HOME_ADDR", "WORK_ADDR"];
-  const [o, d] = await Promise.all([place(env[a]), place(env[b])]);
-  const n = now(), [opts, rec] = await trips(o, d, n, n + AHEAD * MIN);
+  const n = now(), [opts, rec] = await trips(back, n, n + AHEAD * MIN);
   return { date: n, opts, rec, at: now(), lf: n, lt: n + AHEAD * MIN, route: back ? "Haus 21 → Home" : "Home → Haus 21" };
 }
 
@@ -181,18 +204,20 @@ function render(s) {
     ? `<p class="eyebrow">Next clean trip · leave</p><h1>${T(rec.leave)}</h1><p class="lead">Arrive ${T(rec.arr)} · ${Math.round((rec.arr - rec.leave) / MIN)} min door to door</p>`
     : `<p class="eyebrow">Heads up</p><h1 class="bad">No clean option</h1><p class="lead">Nothing leaving ${win} gets you there without a problem. Check the list.</p>`;
   const cards = s.opts.map(card).join("") || '<p class="empty">RMV returned no connections.</p>';
-  const date = new Date(s.date).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "short", day: "2-digit", month: "short" }).replace(",", "");
+  const dd = new Date(s.date), date = `${"Sun Mon Tue Wed Thu Fri Sat".split(" ")[dd.getUTCDay()]} ${iso(s.date).slice(8, 10)} ${"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[dd.getUTCMonth()]}`;
   const brief = E("BRIEF_URL") ? `<br><a href="${esc(E("BRIEF_URL"))}">Morning brief →</a>` : "";
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="theme-color" content="#1b2433">
 <noscript><meta http-equiv="refresh" content="120"></noscript><title>Commute</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>${CSS}</style></head><body>
-<header class="top"><div>${hero}<p class="meta">${date} · ${s.route} · trips leaving ${win} · live RMV data as of ${T(s.at)}</p><span class="rf" id="rf">updates every 2 min</span></div></header>
+<header class="top"><div>${hero}<p class="meta">${date} · ${s.route} · trips leaving ${win} · live RMV data as of ${T(s.at)}</p><button class="rb" id="rb" type="button">↻ Refresh now</button> <span class="rf" id="rf">updates every 2 min</span></div></header>
 <main>${cards}
 <footer>Tap a trip for every train, platform and walk. Times include walking from your door.${brief}</footer>
 </main><script>
-let n=120;const rf=document.getElementById('rf');setInterval(()=>{n--;rf.textContent=n>0?\`refreshing in \${n} s\`:'refreshing…';if(n<=0)location.replace(location.pathname+'?v='+Date.now())},1000);
+let n=120;const rf=document.getElementById('rf'),rb=document.getElementById('rb');
+const go=f=>{rb.disabled=true;rb.textContent='↻ Refreshing…';location.replace(location.pathname+(f?'?fresh=1&v=':'?v=')+Date.now())};
+rb.onclick=()=>go(1);setInterval(()=>{n--;rf.textContent=n>0?\`refreshing in \${n} s\`:'refreshing…';if(n<=0)go()},1000);
 </script></body></html>`;
 }
 
@@ -233,7 +258,8 @@ summary{list-style:none;cursor:pointer;padding:15px 18px}summary::-webkit-detail
 .tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}.tag{font-style:normal;font-size:12px;padding:1px 7px;border-radius:6px;background:var(--soft);color:var(--mute)}
 .tag.warn{background:var(--warnb);color:var(--warn)}.tag.bad{background:var(--badb);color:var(--bad)}b.bad{color:var(--bad)}
 .note{margin:6px 0 0;font-size:13px;color:var(--warn)}.empty,footer{color:var(--mute);font-size:12.5px}footer{margin:22px 4px 0;text-align:center}footer a{color:inherit}
-.rf{display:inline-block;margin-top:10px;padding:4px 10px;border-radius:99px;background:rgba(255,255,255,.14);font-size:12px}
+.rf,.rb{display:inline-block;margin-top:10px;padding:4px 10px;border-radius:99px;background:rgba(255,255,255,.14);font-size:12px}
+.rb{border:0;color:inherit;font:600 13px Inter,system-ui,sans-serif;padding:7px 14px;background:rgba(255,255,255,.24);cursor:pointer;margin-right:4px}.rb:active{transform:scale(.97)}.rb:disabled{opacity:.7}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}`;
 
 const link = () => E("PAGE_URL") && `${E("PAGE_URL")}?v=${iso(now()).slice(0, 16).replace(/\D/g, "")}`;
@@ -331,6 +357,11 @@ export default {
       const r = await fetch("https://www.rmv.de" + url.pathname + url.search, { headers: { accept: "application/json", "user-agent": "commute-relay" } });
       return new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") || "application/json" } });
     }
+    if (url.pathname === "/_trip") {
+      if (!keyed(req)) return new Response("forbidden", { status: 403 });
+      try { return Response.json(await chunk(Object.fromEntries(url.searchParams))); }
+      catch (err) { return new Response(err.message, { status: 502 }); }
+    }
     if (url.pathname === "/ping") {
       if (!keyed(req)) return new Response("forbidden", { status: 403 });
       const s = await snapshot(hourOf(now()) >= 12);
@@ -339,7 +370,7 @@ export default {
     }
     if (url.pathname !== "/") return new Response("not found", { status: 404 });
     const back = hourOf(now()) >= 12;
-    if (!cached || cached.back !== back || Date.now() - cached.t > MIN) {
+    if (!cached || cached.back !== back || Date.now() - cached.t > MIN || url.searchParams.has("fresh")) {
       try { cached = { back, t: Date.now(), html: render(await snapshot(back)) }; }
       catch (err) { console.log("page failed:", err.message); return new Response("RMV is not answering right now. Try again in a minute.", { status: 502 }); }
     }

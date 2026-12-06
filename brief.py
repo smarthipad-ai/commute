@@ -563,9 +563,6 @@ def past_news():
 
 
 def news(d, evening):
-    if evening:
-        return None
-
     def items(src, url, n):
         out = []
         for x in ET.fromstring(get(url, headers=UA)).iter("item"):
@@ -587,8 +584,9 @@ def news(d, evening):
             if len(out) == n:
                 break
         return out
-    today, past = now().date().isoformat(), past_news()
-    past = dict(sorted((k, v) for k, v in past.items() if k < today)[-2:])  # a re-run today mustn't count this morning's brief as old
+    today, logged = now().date().isoformat(), past_news()
+    # evening: page only, news since this morning's brief, and the log stays as the mornings left it
+    past = dict(sorted(logged.items())[-2:] if evening else sorted((k, v) for k, v in logged.items() if k < today)[-2:])  # a re-run today mustn't count this morning's brief as old
     old, seen, kept, groups = [t for v in past.values() for t in v], set(), [], []
     for title, feeds in NEWS:
         got = []
@@ -604,8 +602,8 @@ def news(d, evening):
     gist = summary(groups)
     return Sec("📰", "News", ([gist] if gist else []) + [x["title"] for _, g in groups for x in g], kind="news",
                data=dict(groups=groups, summary=gist, src="BBC · Guardian · Hindustan Times · CNBC · Mint" + (" · summary by Gemini" if gist else ""),
-                         log={**past, today: [x["title"] for x in kept]}),
-               ping=[gist] if gist else [g[0]["title"] for _, g in groups])
+                         log=logged if evening else {**past, today: [x["title"] for x in kept]}),
+               ping=[] if evening else [gist] if gist else [g[0]["title"] for _, g in groups])
 
 
 def summary(groups):

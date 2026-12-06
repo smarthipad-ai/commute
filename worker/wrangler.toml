@@ -14,3 +14,7 @@ id = "47a58faa4aa74e0ab551c6609d88b7b0"
 [vars]
 PAGE_URL = "https://commute.smarthipad.workers.dev/"
 BRIEF_URL = "https://smarthipad-ai.github.io/commute/brief/"
+
+[[services]]
+binding = "SELF"
+service = "commute"
