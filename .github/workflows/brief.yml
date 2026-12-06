@@ -46,6 +46,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           FX: ${{ vars.FX || 'INR' }}
+          LIVE_URL: ${{ vars.LIVE_URL }}
           PAGE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
           GH_REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
           FORCE: ${{ github.event_name == 'workflow_dispatch' && !inputs.auto }}

@@ -1,0 +1,16 @@
+name = "commute"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[triggers]
+# UTC; covers 07:00–09:00 and 15:00–17:30 Berlin in summer and winter time. The code decides from the Berlin clock.
+crons = ["*/5 5-16 * * MON-FRI"]
+
+[[kv_namespaces]]
+binding = "KV"
+id = "47a58faa4aa74e0ab551c6609d88b7b0"
+
+[vars]
+PAGE_URL = "https://commute.smarthipad.workers.dev/"
+BRIEF_URL = "https://smarthipad-ai.github.io/commute/brief/"

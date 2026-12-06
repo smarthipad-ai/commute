@@ -817,7 +817,7 @@ def run(d, evening, wait_until=None, sections=None, publish=True):
     log = "\n".join(message(secs, d, evening, public=True))
     try:
         if publish:
-            ctx = dict(pic=picture(now().date()), quote=quote_of(d), leave=LEAVE, page_url=E("PAGE_URL") or "../", made=T(now()),
+            ctx = dict(pic=picture(now().date()), quote=quote_of(d), leave=LEAVE, page_url=E("LIVE_URL") or E("PAGE_URL") or "../", made=T(now()),
                        name=E("NAME", "Smarth"), today=now().date(), now=now())
             seen = next((s.data["log"] for s in secs if s.kind == "news"), None)
             c.publish(page(secs, d, evening, ctx), "brief/index.html", extra={**app_files(), **({"brief/news.json": json.dumps(seen)} if seen else {})})
