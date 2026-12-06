@@ -157,9 +157,10 @@ async function trips(back, lf, lt) {
   return [out, rec];
 }
 
-async function snapshot(back) {
-  const n = now(), [opts, rec] = await trips(back, n, n + AHEAD * MIN);
-  return { date: n, opts, rec, at: now(), lf: n, lt: n + AHEAD * MIN, route: back ? "Haus 21 → Home" : "Home → Haus 21" };
+// from: search from an earlier time, so a watched trip stays in the list after you've left
+async function snapshot(back, from) {
+  const n = now(), lf = Math.min(from || n, n), [opts, rec] = await trips(back, lf, n + AHEAD * MIN);
+  return { date: n, opts, rec, at: now(), lf, lt: n + AHEAD * MIN, route: back ? "Haus 21 → Home" : "Home → Haus 21" };
 }
 
 const short = n => n.replace(/^Frankfurt \(Main\)\s*-?\s*/, "");
@@ -205,7 +206,7 @@ function render(s) {
     : `<p class="eyebrow">Heads up</p><h1 class="bad">No clean option</h1><p class="lead">Nothing leaving ${win} gets you there without a problem. Check the list.</p>`;
   const cards = s.opts.map(card).join("") || '<p class="empty">RMV returned no connections.</p>';
   const dd = new Date(s.date), date = `${"Sun Mon Tue Wed Thu Fri Sat".split(" ")[dd.getUTCDay()]} ${iso(s.date).slice(8, 10)} ${"Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ")[dd.getUTCMonth()]}`;
-  const brief = E("BRIEF_URL") ? `<br><a href="${esc(E("BRIEF_URL"))}">Morning brief →</a>` : "";
+  const brief = (E("BRIEF_URL") ? `<br><a href="${esc(E("BRIEF_URL"))}">Morning brief →</a> · ` : "<br>") + '<a href="/stats">Delay history →</a>';
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="theme-color" content="#1b2433">
 <noscript><meta http-equiv="refresh" content="120"></noscript><title>Commute</title>
@@ -277,7 +278,7 @@ function headline(nw) {
   return [...top.values()].map(([n, t, w]) => `${n} ${T(t)} ` + (typeof w === "number" ? `${w}+ min late` : w)).join(", ");
 }
 
-function notify(s, nw = [], cleared = [], back = false) {
+function notify(s, nw = [], cleared = [], back = false, acts = []) {
   const rec = s.rec, url = link();
   let title = nw.length ? "⚠ " + headline(nw)
     : cleared.length ? "✅ " + cleared.map(k => JSON.parse(k)).sort((a, b) => a[1] - b[1]).map(([n, t]) => `${n} ${T(t)}`).join(", ") + " back to normal"
@@ -287,15 +288,15 @@ function notify(s, nw = [], cleared = [], back = false) {
     `${T(m.leave)} → ${T(m.arr)} · ${m.rides.map(r => r.name).join(" ")} ${m.ok ? "✓" : "⚠ " + m.issues[0][0] + " " + m.issues[0][2]}`);
   return send({ title, message: lines.join("\n") || "No connections.", priority: nw.length ? 4 : cleared.length ? 2 : 3,
     tags: [nw.length ? "warning" : cleared.length || back ? "white_check_mark" : "train"],
-    ...(url && { click: url, actions: [{ action: "view", label: "Details", url }] }) });
+    ...(url && { click: url }), actions: acts.length ? acts : url ? [{ action: "view", label: "Details", url }] : [] });
 }
 
-function goPing(s, go) {
+function goPing(s, go, acts = []) {
   const skipped = s.opts.filter(m => !m.gone && m.leave < go.leave && m.issues.length);
   const lines = [go.rides.map(r => `${r.name} ${T(r.dep)}` + (r.track ? ` pl. ${r.track}` : "")).join(" · "),
     ...skipped.slice(0, 2).map(m => `Skipping ${T(m.leave)}: ${m.issues[0][0]} ${m.issues[0][2]}`)];
   return send({ title: `🚶 Time to go: leave ${T(go.leave)} → arrive ${T(go.arr)}`, message: lines.join("\n"), priority: 4, tags: ["walking"],
-    ...(link() && { click: link() }) });
+    ...(link() && { click: link() }), actions: acts });
 }
 
 const outage = last => send({ title: "⚠ RMV is down: no live train data", priority: 3, tags: ["warning"],
@@ -315,34 +316,158 @@ function session(n) {
   return null;
 }
 
+// delay history in D1 (schema.sql): one row per ride per day; the last check before departure sets `delay`
+const UPSERT = `INSERT INTO rides VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET delay = excluded.delay,
+  worst = max(worst, excluded.worst), cancelled = max(cancelled, excluded.cancelled)
+  WHERE delay != excluded.delay OR worst < excluded.worst OR cancelled < excluded.cancelled`;
+async function log(s, w) {
+  if (!env.DB) return;
+  const rows = new Map();
+  for (const r of s.opts.flatMap(m => m.rides)) if (!r.demand) {
+    const d = r.cancelled ? 0 : Math.max(r.delay, 0);
+    rows.set([r.name, r.frm, r.pdep].join("|"), [ymd(r.pdep), w, r.name, short(r.frm), T(r.pdep), d, d, +r.cancelled]);
+  }
+  if (rows.size) { const q = env.DB.prepare(UPSERT); await env.DB.batch([...rows.values()].map(v => q.bind(...v))); }
+}
+
+const stats = async (from, to = "9999") => (await env.DB.prepare(`SELECT dir, line, stop, plan, COUNT(*) days,
+  SUM(cancelled = 0 AND delay >= ${LATE}) late, SUM(cancelled) canc, AVG(CASE WHEN cancelled = 0 THEN delay END) avg,
+  AVG(CASE WHEN cancelled = 0 AND delay >= ${LATE} THEN delay END) when_late, MAX(worst) worst
+  FROM rides WHERE day >= ? AND day <= ? GROUP BY dir, line, stop, plan ORDER BY dir, plan, line`).bind(from, to).all()).results;
+const bad = r => r.late + r.canc;
+const says = r => `${r.line} ${r.plan} from ${r.stop}: ` + [r.late && `late ${r.late}`, r.canc && `cancelled ${r.canc}`].filter(Boolean).join(", ") +
+  ` of ${r.days} days` + (r.late ? `, +${Math.round(r.when_late)} min when late` : "");
+
+// Friday after the evening session: what went wrong this week, worst rides first
+async function weekly(n) {
+  const key = `wk:${ymd(n)}`;
+  if (!env.DB || await env.KV.get(key)) return;
+  const done = () => env.KV.put(key, "1", { expirationTtl: 2 * DAY / 1000 });
+  const rs = (await stats(ymd(n - wd(n) * DAY), ymd(n))).filter(r => r.days >= 2);
+  if (!rs.length) return done();
+  const worst = rs.filter(bad).sort((a, b) => bad(b) / b.days - bad(a) / a.days || b.days - a.days).slice(0, 4);
+  const sum = (dir, k) => rs.filter(r => r.dir === dir).reduce((a, r) => a + r[k], 0);
+  const url = E("PAGE_URL") && E("PAGE_URL") + "stats";
+  const all = rs.reduce((a, r) => a + r.days, 0), late = rs.reduce((a, r) => a + bad(r), 0);
+  await send({ title: late ? `📊 Commute week: ${late} of ${all} rides late or cancelled` : `📊 Commute week: all ${all} rides on time`,
+    message: [`Mornings: ${sum("am", "late") + sum("am", "canc")} late or cancelled of ${sum("am", "days")} rides seen`,
+      `Evenings: ${sum("pm", "late") + sum("pm", "canc")} of ${sum("pm", "days")}`, ...worst.map(says)].join("\n"),
+    priority: 2, tags: ["bar_chart"], ...(url && { click: url }) });
+  await done();
+}
+
+function statsPage(rs, days) {
+  const share = r => (r.late + r.canc) / r.days, cls = r => r.days < 3 ? "" : share(r) >= .4 ? "bad" : share(r) <= .1 ? "ok" : "warn";
+  const sec = (dir, name) => {
+    const x = rs.filter(r => r.dir === dir);
+    if (!x.length) return "";
+    const tips = x.filter(r => r.days >= 3 && share(r) >= .4).map(r => `<li>${esc(says(r))}</li>`).join("");
+    return `<h2>${name}</h2>${tips ? `<ul class="tips">${tips}</ul>` : ""}<table><tr><th>Planned</th><th>Line</th><th>From</th><th>Late</th><th>Avg</th><th>Worst</th></tr>` +
+      x.map(r => `<tr class="${cls(r)}"><td>${r.plan}</td><td>${esc(r.line)}</td><td>${esc(r.stop)}</td><td>${r.late + r.canc}/${r.days}${r.canc ? ` <small>(${r.canc}×✕)</small>` : ""}</td>` +
+        `<td>${r.avg == null ? "–" : "+" + r.avg.toFixed(1)}</td><td>+${r.worst}</td></tr>`).join("") + "</table>";
+  };
+  const nav = [7, 28, 90].map(d => d === days ? `<b>${d} days</b>` : `<a href="?days=${d}">${d} days</a>`).join(" · ");
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Commute stats</title><style>${CSS}
+h2{font:600 22px Fraunces,Georgia,serif;margin:24px 4px 8px}table{width:100%;border-collapse:collapse;background:var(--card);border-radius:16px;overflow:hidden;box-shadow:var(--shadow);font-size:13.5px}
+th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line)}th{color:var(--mute);font-weight:600;font-size:12px}td:first-child{font-variant-numeric:tabular-nums;font-weight:600}
+tr.bad td{color:var(--bad)}tr.ok td:first-child{color:var(--ok)}.tips{margin:0 4px 10px;padding-left:18px;color:var(--bad);font-size:13.5px}.nav{margin-top:8px}.nav a{color:inherit}</style></head><body>
+<header class="top"><div><p class="eyebrow">Delay history · last ${days} days</p><h1>Commute stats</h1>
+<p class="meta">Every ride the live check saw, with its delay just before it left. Late = +${LATE} min or more, or cancelled. Red rows are late on 40%+ of 3+ days.</p>
+<p class="meta nav">${nav} · <a href="/">Live →</a></p></div></header><main>
+${(sec("am", "Mornings · home → work") + sec("pm", "Evenings · work → home")) || '<p class="card empty" style="padding:16px 18px">No rides logged yet: data starts with the next live session.</p>'}
+</main></body></html>`;
+}
+
+// ping buttons (ntfy "http" actions). Each URL is signed with RELAY_KEY for one action, day and session,
+// so the key itself never goes to ntfy. Flags live in KV: `off:<date>` (whole day quiet), `x:<date>:<w>` ({ mute, track }).
+let hkey = null;
+async function sign(...v) {
+  hkey ||= await crypto.subtle.importKey("raw", new TextEncoder().encode(env.RELAY_KEY), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const b = new Uint8Array(await crypto.subtle.sign("HMAC", hkey, new TextEncoder().encode(v.join("\n"))));
+  return [...b.slice(0, 16)].map(x => x.toString(16).padStart(2, "0")).join("");
+}
+const tkey = m => [m.leave, m.arr, ...m.rides.filter(r => !r.demand).map(r => `${r.name}~${r.pdep}`)].join("|");
+async function btn(label, a, w, t = "") {
+  const d = ymd(now()), q = new URLSearchParams({ a, d, w, t, s: await sign(a, d, w, t) });
+  return { action: "http", label, url: `${E("PAGE_URL")}act?${q}`, method: "POST", clear: true };
+}
+async function buttons(w, trip) {
+  if (!env.RELAY_KEY || !E("PAGE_URL")) return [];
+  return Promise.all([trip && btn(`🚶 Leaving ${T(trip.leave)}`, "go", w, tkey(trip)), btn(`🔕 Mute till ${E(w === "am" ? "AM_TO" : "PM_TO")}`, "mute", w),
+    w === "am" && btn("🏠 WFH today", "off", w)].filter(Boolean));
+}
+const flags = async (d, w) => ({ off: !!(await env.KV.get(`off:${d}`)), ...((await env.KV.get(`x:${d}:${w}`, "json")) || {}) });
+
+async function act(url) {
+  const q = Object.fromEntries(url.searchParams), { a, d, w, t = "" } = q, n = now();
+  if (!["go", "mute", "off", "undo"].includes(a) || !["am", "pm"].includes(w) || d !== ymd(n) || q.s !== await sign(a, d, w, t))
+    return new Response("forbidden", { status: 403 });
+  const xk = `x:${d}:${w}`, x = (await env.KV.get(xk, "json")) || {}, ttl = { expirationTtl: 2 * 86400 }, undo = [await btn("↩ Undo", "undo", w)];
+  let title, message;
+  if (a === "off") { await env.KV.put(`off:${d}`, "1", ttl); title = "🏠 WFH today: no commute pings"; message = "Delays are still logged for /stats."; }
+  else if (a === "mute") { await env.KV.put(xk, JSON.stringify({ ...x, mute: true }), ttl); title = `🔕 Muted till ${E(w === "am" ? "AM_TO" : "PM_TO")}`; message = "Still checking and logging, just quiet."; }
+  else if (a === "go") {
+    const [leave, arr, ...rides] = t.split("|"), rs = rides.map(r => r.split("~"));
+    await env.KV.put(xk, JSON.stringify({ ...x, track: { leave: +leave, arr: +arr, rides: rs.map(([nm, p]) => JSON.stringify([nm, +p])) } }), ttl);
+    title = `🚶 Watching your ${rs.map(([nm, p]) => `${nm} ${T(+p)}`).join(" → ")}`;
+    message = `Arrive ${T(+arr)}. You'll only hear about these rides now; no time-to-go or hourly pings.`;
+  } else { await env.KV.delete(`off:${d}`); await env.KV.delete(xk); title = "🔔 Commute pings back on"; message = "Muting, WFH and trip watching cleared for this session."; }
+  await send({ title, message, priority: 2, tags: ["ok_hand"], ...(a !== "undo" && { actions: undo }) });
+  return new Response("ok\n");
+}
+
 async function tick(scheduled) {
   const n = now(), slot = now(scheduled) - now(scheduled) % (5 * MIN), w = session(n);
+  if (wd(n) === 4 && n >= hm(n, "17:45")) await weekly(n);
   if (!w) return console.log("no session", iso(n));
   const key = `st:${ymd(n)}:${w}`, back = w === "pm";
   const st = (await env.KV.get(key, "json")) || { seen: null, hour: null, pinged: 0, gone: false, fails: 0, good: 0 };
   const save = () => env.KV.put(key, JSON.stringify(st), { expirationTtl: 2 * 86400 });
+  // off/mute: keep checking and logging, send nothing. Watching a trip: only its rides, until it arrives
+  const f = await flags(ymd(n), w), track = f.track && n <= f.track.arr ? new Set(f.track.rides) : null;
+  const quiet = f.off || f.mute || (f.track && !track);
   let s;
-  try { s = await snapshot(back); }
+  try { s = await snapshot(back, track && f.track.leave); }
   catch (e) {
-    if (++st.fails === OUTAGE) await outage(st.good);
+    if (++st.fails === OUTAGE && !quiet) await outage(st.good);
     await save();
     throw e;
   }
+  if (track) for (const m of s.opts) if (m.rides.some(r => track.has(JSON.stringify([r.name, r.pdep])))) m.gone = false;
+  try { await log(s, w); } catch (e) { console.log("history not saved:", e.message); }
   const restored = st.fails >= OUTAGE;
   Object.assign(st, { fails: 0, good: n });
-  const k = sig(s), seen = st.seen || [];
-  const nw = st.seen ? k.filter(x => !seen.includes(x)) : [];
+  const k = sig(s), seen = st.seen || [], mine = r => !track || track.has(r);
+  const nw = st.seen ? k.filter(x => !seen.includes(x) && mine(ride(x))) : [];
   const ok = fine(s), still = new Set(k.map(ride));
-  const cleared = [...new Set(seen.map(ride))].filter(r => ok.has(r) && !still.has(r));
-  let hourly = hourOf(slot) !== st.hour && slot - st.pinged >= 30 * MIN;
+  const cleared = [...new Set(seen.map(ride))].filter(r => ok.has(r) && !still.has(r) && mine(r));
+  let hourly = !track && hourOf(slot) !== st.hour && slot - st.pinged >= 30 * MIN;
   const goAt = back ? E("WORK_LEAVE") : E("BRIEF_LEAVE");
-  if (goAt && !st.gone) {
+  if (goAt && !st.gone && !track && !quiet) {
     const t0 = hm(slot, goAt), go = s.opts.find(m => m.ok && !m.gone && m.leave >= t0);
-    if (go && n >= t0 - 30 * MIN && go.leave - n <= 12 * MIN) { await goPing(s, go); st.gone = true; hourly = false; await save(); }
+    if (go && n >= t0 - 30 * MIN && go.leave - n <= 12 * MIN) {
+      await goPing(s, go, await buttons(w, go)); st.gone = true; hourly = false; await save();
+    }
   }
-  if (nw.length || cleared.length || hourly || restored) { await notify(s, nw, cleared, restored); st.pinged = slot; }
+  if (!quiet && (nw.length || cleared.length || hourly || restored)) {
+    await notify(s, nw, cleared, restored, await buttons(w, !track && s.rec)); st.pinged = slot;
+  }
   Object.assign(st, { hour: hourOf(slot), seen: [...new Set([...seen, ...k])].filter(x => !cleared.includes(ride(x))) });
   await save();
+}
+
+// starts the brief on GitHub at 06:15, 14:15 and 19:15 Berlin: GitHub's own schedule runs hours late.
+// The cron fires at both UTC offsets; only the one that is the right Berlin hour dispatches. brief.py decides the rest from its clock.
+const BRIEF_CRON = "15 4,5,12,13,17,18 * * *";
+async function kick(at) {
+  const h = hourOf(now(at));
+  if (![6, 14, 19].includes(h)) return console.log("no brief at", T(now(at)));
+  if (!env.GH_TOKEN) return console.log("GH_TOKEN not set");
+  await get(`https://api.github.com/repos/${env.GH_REPO}/actions/workflows/brief.yml/dispatches`, 3, { method: "POST",
+    headers: { authorization: `Bearer ${env.GH_TOKEN}`, accept: "application/vnd.github+json", "user-agent": "commute-worker" },
+    body: JSON.stringify({ ref: "main", inputs: { auto: "true" } }) });
+  console.log("brief started", T(now(at)));
 }
 
 let cached = null;
@@ -368,6 +493,12 @@ export default {
       await notify(s);
       return new Response("sent\n");
     }
+    if (url.pathname === "/act") return req.method === "POST" ? act(url) : new Response("POST only", { status: 405 });
+    if (url.pathname === "/stats") {
+      const days = [7, 28, 90].includes(+url.searchParams.get("days")) ? +url.searchParams.get("days") : 28;
+      const rs = env.DB ? await stats(ymd(now() - (days - 1) * DAY)) : [];
+      return new Response(statsPage(rs, days), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    }
     if (url.pathname !== "/") return new Response("not found", { status: 404 });
     const back = hourOf(now()) >= 12;
     if (!cached || cached.back !== back || Date.now() - cached.t > MIN || url.searchParams.has("fresh")) {
@@ -378,6 +509,6 @@ export default {
   },
   async scheduled(ev, e) {
     env = e;
-    await tick(ev.scheduledTime);
+    await (ev.cron === BRIEF_CRON ? kick : tick)(ev.scheduledTime);
   },
 };

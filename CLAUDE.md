@@ -22,13 +22,15 @@ No brief and no live sessions on Hesse public holidays (`commute.holiday()`).
 ## How it gets triggered — important
 
 **GitHub's own `schedule:` cron is not reliable for this repo.** In October 2026 it started runs 4–5 hours late (or not at all),
-so every run missed its window and quit silently. The real trigger is **cron-job.org**:
+so every run missed its window and quit silently. The real trigger is **the Worker's second cron** (`15 4,5,12,13,17,18 * * *` UTC,
+since 2026-12-06; before that cron-job.org):
 
-- One job POSTs to `https://api.github.com/repos/smarthipad-ai/commute/actions/workflows/tick.yml/dispatches`
-  with body `{"ref":"main"}` at **06:15, 14:15 and 19:15 Europe/Berlin** (crontab `15 6,14,19 * * *`).
-- Headers: `Authorization: Bearer <fine-grained PAT>`, `Accept: application/vnd.github+json`, `Content-Type: application/json`, `User-Agent: cron-job-commute`.
-- The PAT is fine-grained, scoped to this repo only, with **Actions: Read and write**. A 403 from the job means the token lost access or permission.
-- `tick.yml` starts `brief.yml` (`auto=true`). `brief.py` decides from the **actual clock** what to do, so extra or late runs are harmless.
+- `kick()` in `worker/src/index.js` runs at both UTC offsets and dispatches only when it is **06:15, 14:15 or 19:15 Berlin**:
+  `POST https://api.github.com/repos/$GH_REPO/actions/workflows/brief.yml/dispatches` with `{"ref":"main","inputs":{"auto":"true"}}`.
+- It authenticates with the Worker secret `GH_TOKEN`: a fine-grained PAT scoped to this repo only, with **Actions: Read and write**.
+  Without it `kick()` only logs "GH_TOKEN not set". A 403/404 in `npm run logs` means the token expired or lost access.
+- `brief.py` decides from the **actual clock** what to do, so extra or late runs are harmless.
+- `tick.yml` (which starts `brief.yml` with `auto=true`) is kept for manual or external triggers.
 - The GitHub crons in `brief.yml` are kept only as a slow fallback.
 - The live commute doesn't use any of this: the Worker's cron (`worker/wrangler.toml`, every 5 min 05–16 UTC Mon–Fri) is on time,
   and `tick()` decides from the Berlin clock. Session state (steps told, last hourly ping, time-to-go sent, failed checks) is in
@@ -44,8 +46,18 @@ Workflow inputs: `brief.yml` `evening` (send heads-up now) and `auto` (behave li
 ## Files
 
 - `worker/src/index.js` — the live commute: a JS port of `commute.py`'s `model`/`trips`/`render`/`notify`/`go_ping`/`sig`/`fine`/`holiday`
-  plus `tick()` (cron), `/` (page), `/ping` and `/hapi/*` (both need `x-relay-key`). **Keep it in step with `commute.py`** when changing
+  plus `tick()` (live cron), `kick()` (brief cron), `log()`/`weekly()` (delay history), `/` (page), `/stats` (history page), `/act` (ping buttons), `/ping` and `/hapi/*` (both need `x-relay-key`). **Keep it in step with `commute.py`** when changing
   trip or alert logic. Times there are Berlin wall-clock ms stored as UTC, like RMV's local strings.
+- `worker/schema.sql` — D1 table `rides` (binding `DB`, database `commute`): one row per ride per day and direction, upserted by every
+  live check (`delay` = last seen, i.e. closest to departure; `worst`; `cancelled` sticks). Unchanged rows aren't rewritten
+  (~25–1500 row writes a day; free plan allows 100k). `/stats?days=7|28|90` shows it (public, like `/`); `weekly()` sends one summary ping
+  on Fridays from 17:45 (KV `wk:<date>`). Apply schema changes with `npx wrangler d1 execute commute --remote --file schema.sql`.
+- **Ping buttons** (ntfy `http` actions → `POST /act`): 🚶 Leaving HH:MM (watch only that trip's rides until it arrives: no hourly or
+  time-to-go pings, and the RMV search starts at its departure so it stays visible after you've left), 🔕 Mute till end of session,
+  🏠 WFH today (morning only; quiet all day). Each answers with a quiet confirmation ping carrying ↩ Undo. Muted/WFH sessions still check
+  and log to `/stats`. URLs carry an HMAC of action+day+session+trip keyed by `RELAY_KEY`, valid only that day, so the key never goes
+  to ntfy. KV: `off:<date>`, `x:<date>:am|pm` = `{ mute, track: { leave, arr, rides } }`. Live/time-to-go pings carry the buttons;
+  `/ping` keeps the plain Details link.
 - `commute.py` — RMV HAPI client (`hapi`, `trips`, `model`) and helpers (`get`, `now`, `hm`, `holiday`, `publish`) used by the brief.
   Its `watch` loop no longer runs on GitHub; it still runs standalone: `--live`, `--back`, `--check`, `--watch`.
 - `brief.py` — the brief. Each section is `f(d, evening) -> Sec | None` in `SECTIONS`; one failing section shows as "unavailable"
@@ -53,7 +65,7 @@ Workflow inputs: `brief.yml` `evening` (send heads-up now) and `auto` (behave li
 - `brief_ui.py` — HTML for `/brief/`: renderers keyed by `Sec.kind` in `RENDER`, page order in `ORDER`, inline CSS/JS,
   home-screen app files (`app_files()`, generated PNG icons).
 - `brief_data.py` — static content: quotes, German words of the day, bin colours.
-- `.github/workflows/` — `tick.yml` (timer entry point), `brief.yml`.
+- `.github/workflows/` — `tick.yml` (manual/external entry point), `brief.yml`.
 
 ## Secrets and variables
 

@@ -5,7 +5,8 @@ workers_dev = true
 
 [triggers]
 # UTC; covers 07:00–09:00 and 15:00–17:30 Berlin in summer and winter time. The code decides from the Berlin clock.
-crons = ["*/5 5-16 * * MON-FRI"]
+# The second starts the brief on GitHub at 06:15, 14:15 and 19:15 Berlin (both offsets listed; kick() picks the right one).
+crons = ["*/5 5-16 * * MON-FRI", "15 4,5,12,13,17,18 * * *"]
 
 [[kv_namespaces]]
 binding = "KV"
@@ -13,8 +14,15 @@ id = "47a58faa4aa74e0ab551c6609d88b7b0"
 
 [vars]
 PAGE_URL = "https://commute.smarthipad.workers.dev/"
+GH_REPO = "smarthipad-ai/commute"
 BRIEF_URL = "https://smarthipad-ai.github.io/commute/brief/"
 
 [[services]]
 binding = "SELF"
 service = "commute"
+
+# ride delay history (schema.sql), written by tick(), read by /stats and the Friday summary
+[[d1_databases]]
+binding = "DB"
+database_name = "commute"
+database_id = "e9a0629f-f7d1-4dd3-9ae8-248cb16e7dc1"

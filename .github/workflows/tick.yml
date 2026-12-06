@@ -1,5 +1,5 @@
 name: tick
-# Started on time by an external timer (cron-job.org) at 06:15, 14:15 and 19:15 Berlin time, because GitHub's own
+# Manual or external entry point. The brief is now started on time by the Cloudflare Worker (kick() in worker/), because GitHub's own
 # scheduler runs hours late. It just starts the brief, which decides from the clock what, if anything, to do.
 # The live commute sessions run on the Cloudflare Worker in worker/, not here.
 on:
