@@ -75,10 +75,12 @@ function kind(name) {
   return n.includes("BUS") ? "bus" : "rail";
 }
 
+const spot = p => p.type === "ADR" ? "Pick-up point" : p.name;  // an on-demand ride can begin or end at the door, and this page is public
+
 function model(t) {
   const legs = [], raw = t.LegList.Leg;
   for (const l of raw) {
-    const o = l.Origin, d = l.Destination, base = { ride: true, frm: o.name, to: d.name, dep: at(o), pdep: at(o, false), arr: at(d), parr: at(d, false) };
+    const o = l.Origin, d = l.Destination, base = { ride: true, frm: spot(o), to: spot(d), dep: at(o), pdep: at(o, false), arr: at(d), parr: at(d, false) };
     if (["TETA", "TAXI"].includes(l.type)) {
       const name = (l.name || "On-demand").split(/\s+/).filter(Boolean).join(" ");
       legs.push({ ...base, name, kind: "demand", dir: "", track: null, moved: false, cancelled: false, risk: false,
