@@ -263,6 +263,16 @@ summary{list-style:none;cursor:pointer;padding:15px 18px}summary::-webkit-detail
 .rb{border:0;color:inherit;font:600 13px Inter,system-ui,sans-serif;padding:7px 14px;background:rgba(255,255,255,.24);cursor:pointer;margin-right:4px}.rb:active{transform:scale(.97)}.rb:disabled{opacity:.7}
 @media (prefers-reduced-motion:reduce){*{animation:none!important}}`;
 
+// the next trips for another Worker of the user, over a service binding. Only what / shows too: never pass legs on whole, a walk's "to" is a street address
+function live(s) {
+  const next = s.opts.filter(m => !m.gone), list = next.slice(0, 4);
+  if (s.rec && !list.includes(s.rec)) list.push(s.rec);
+  return { at: T(s.at), trips: list.map(m => ({ leave: T(m.leave), arr: T(m.arr), mins: Math.round((m.arr - m.leave) / MIN), ok: m.ok, rec: m.rec,
+    say: m.issues.some(i => i[2] === "cancelled") ? "Cancelled" : m.issues.length ? m.issues[0][2][0].toUpperCase() + m.issues[0][2].slice(1) : "On time",
+    rides: m.rides.map(r => ({ name: r.name, kind: r.kind, from: short(r.frm), to: short(r.to), dep: T(r.dep), arr: T(r.arr), delay: r.delay, bad: r.cancelled || r.risk || r.delay >= LATE,
+      info: [r.cancelled && "Cancelled", !r.cancelled && r.delay > 0 && `+${r.delay} min, planned ${T(r.pdep)}`, r.risk && "Connection at risk", r.track && `Platform ${r.track}${r.moved ? " (changed)" : ""}`, ...r.notes.slice(0, 2)].filter(Boolean).join(". ") })) })) };
+}
+
 const link = () => E("PAGE_URL") && `${E("PAGE_URL")}?v=${iso(now()).slice(0, 16).replace(/\D/g, "")}`;
 
 async function send(msg) {
@@ -470,7 +480,11 @@ async function kick(at) {
   console.log("brief started", T(now(at)));
 }
 
-let cached = null;
+const recent = {};  // the last look at RMV per direction, good for a minute
+async function look(back, fresh) {
+  const c = recent[+back];
+  return !fresh && c && Date.now() - c.t < MIN ? c : recent[+back] = { s: await snapshot(back), t: Date.now() };
+}
 const keyed = req => env.RELAY_KEY && req.headers.get("x-relay-key") === env.RELAY_KEY;
 
 export default {
@@ -499,13 +513,15 @@ export default {
       const rs = env.DB ? await stats(ymd(now() - (days - 1) * DAY)) : [];
       return new Response(statsPage(rs, days), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
     }
-    if (url.pathname !== "/") return new Response("not found", { status: 404 });
-    const back = hourOf(now()) >= 12;
-    if (!cached || cached.back !== back || Date.now() - cached.t > MIN || url.searchParams.has("fresh")) {
-      try { cached = { back, t: Date.now(), html: render(await snapshot(back)) }; }
-      catch (err) { console.log("page failed:", err.message); return new Response("RMV is not answering right now. Try again in a minute.", { status: 502 }); }
+    if (url.pathname === "/live") {
+      try { return Response.json(live((await look(url.searchParams.get("back") === "1")).s), { headers: { "cache-control": "no-store" } }); }
+      catch (err) { console.log("live failed:", err.message); return new Response("RMV is not answering", { status: 502 }); }
     }
-    return new Response(cached.html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+    if (url.pathname !== "/") return new Response("not found", { status: 404 });
+    let c;
+    try { c = await look(hourOf(now()) >= 12, url.searchParams.has("fresh")); }
+    catch (err) { console.log("page failed:", err.message); return new Response("RMV is not answering right now. Try again in a minute.", { status: 502 }); }
+    return new Response(c.html ||= render(c.s), { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
   },
   async scheduled(ev, e) {
     env = e;
